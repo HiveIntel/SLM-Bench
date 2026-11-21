@@ -192,6 +192,7 @@ Before each experiment, `train.py` measures the idle power for `--idle-seconds` 
 Caveats:
 
 - NVML reports the whole GPU, so other processes using it during a run are counted too. Subtracting the baseline removes their steady draw, not their bursts.
+- On DGX Spark the NVML energy counter undercounts if it is read more often than every 250 ms, so `energy.py` spaces its reads: back-to-back phases share one reading, and phases shorter than 250 ms are padded with idle time. Other tools that read the counter at the same time, such as another energy meter, may still disturb it, so don't run them during a benchmark.
 - The sensors average over up to about a second, so phases shorter than about 5 s are imprecise; `train.py` logs a warning when that happens. Raise `--eval-samples` or `--train-samples` to get longer phases.
 - For whole-system or wall-plug energy, use an external power meter.
 

@@ -26,6 +26,9 @@ import time
 from typing import Dict, Optional
 
 TOTAL_RAILS = ("VDD_IN", "POM_5V_IN")
+# Reading the NVML energy counter more often than this makes it undercount
+# (measured on GB10: -13 % when polled every 100 ms, -40 % every 20 ms)
+COUNTER_MIN_GAP_S = 0.25
 
 
 def _read(path: str) -> float:
@@ -109,6 +112,7 @@ class EnergyMeter:
         )
         self.interval = interval
         self.samples = []
+        self._last_read = None  # (perf time, unix time, counter J) of the last counter read
 
     @classmethod
     def create(cls, **kwargs) -> Optional["EnergyMeter"]:
@@ -123,19 +127,36 @@ class EnergyMeter:
             self.samples.append((time.perf_counter(), self.backend.rails()))
             self._stop.wait(self.interval)
 
+    def _read_counter(self, reuse_recent: bool):
+        """Read the energy counter at a window edge: (perf time, unix time, J).
+
+        Back-to-back windows (idle -> train -> eval) would read the counter
+        twice within milliseconds. A window starting right after another
+        reuses that window's end read, so nothing goes uncounted; a window
+        ending too soon waits out the gap (idle time the baseline removes).
+        """
+        last = self._last_read
+        gap = time.perf_counter() - last[0] if last else float("inf")
+        if gap < COUNTER_MIN_GAP_S:
+            if reuse_recent:
+                return last
+            time.sleep(COUNTER_MIN_GAP_S - gap)
+        read = (time.perf_counter(), time.time(), self.backend.energy_counter_j())
+        if read[2] is not None:
+            self._last_read = read
+        return read
+
     def __enter__(self):
         self.samples = []
         self._stop = threading.Event()
-        self.counter_start = self.backend.energy_counter_j()
-        self.t_start = time.perf_counter()
-        self.unix_start = time.time()  # wall clock, to look up grid carbon intensity
+        # Unix time is kept to look up grid carbon intensity
+        self.t_start, self.unix_start, self.counter_start = self._read_counter(reuse_recent=True)
         self._thread = threading.Thread(target=self._sample_loop, daemon=True)
         self._thread.start()
         return self
 
     def __exit__(self, *exc):
-        self.t_end = time.perf_counter()
-        self.counter_end = self.backend.energy_counter_j()
+        self.t_end, _, self.counter_end = self._read_counter(reuse_recent=False)
         self._stop.set()
         self._thread.join()
         self.samples.append((self.t_end, self.backend.rails()))
