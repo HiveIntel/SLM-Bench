@@ -6,19 +6,31 @@ For each phase (train, eval):
                       is constant, so it cancels against the idle baseline)
     facility energy = system energy x PUE
     CO2             = facility energy x grid carbon intensity averaged over the phase
+    embodied CO2    = device manufacturing footprint x duration / device lifetime
+    footprint CO2   = total CO2 + embodied CO2
 
 "net" is the energy the experiment added on top of idle (marginal view); "total"
-also charges the idle power drawn while it ran (attributional view). The low and
-high values are worst-case bounds combining sensor accuracy, scope calibration
-error and grid-intensity uncertainty, not a statistical confidence interval.
+also charges the idle power drawn while it ran (attributional view). Embodied
+emissions are only counted when --embodied-kg is given; they are added to the
+total view only, since keeping the hardware is not a marginal cost of the run.
+"footprint" is then the SCI (ISO/IEC 21031) operational plus embodied figure.
+The low and high values are worst-case bounds combining sensor accuracy, scope
+calibration error, grid-intensity and embodied-footprint uncertainty, not a
+statistical confidence interval.
+
+Grid intensity is always a location-based average (GHG Protocol Scope 2
+location-based method); the stored carbon_intensity_basis records whether it
+covers lifecycle or only direct (combustion) emissions, and whether it is the
+mix generated or consumed in the zone.
 
 Grid carbon intensity sources:
   fixed            - one value (--carbon-intensity), e.g. a national annual average
   energy-charts    - Fraunhofer ISE Energy-Charts: 15-min CO2eq intensity of public
                      net generation, European countries, no API key. Actual values
                      are published with a delay of about two hours; until then the
-                     forecast is used.
-  electricity-maps - Electricity Maps lifecycle intensity, any zone. Needs
+                     forecast is used. Lifecycle vs direct is not documented.
+  electricity-maps - Electricity Maps consumption intensity, any zone; lifecycle
+                     by default, direct with --emission-factor-type direct. Needs
                      ELECTRICITYMAPS_API_KEY; the free tier covers the last 24 h.
 Any part of a phase a time-resolved source doesn't cover (offline, too old, not
 published) uses the fixed value, and the result records how much did.
@@ -46,12 +58,17 @@ DEFAULTS = {
     "carbon_zone": None,
     "fixed_carbon_intensity": 480.0,  # gCO2/kWh, roughly the world average
     "carbon_intensity_uncertainty": None,  # None: per kind, see INTENSITY_UNCERTAINTY
+    "emission_factor_type": None,  # lifecycle or direct; None: the source's default
     "pue": 1.0,
     "scope_factor": 1.0,
     "scope_offset_w": 0.0,
     "scope_uncertainty": 0.0,
     "electricity_price": 0.15,  # USD/kWh, placeholder
+    "embodied_kg": 0.0,  # manufacturing footprint of the device in kgCO2e; 0: not counted
+    "lifetime_years": 5.0,
+    "embodied_uncertainty": 0.5,
 }
+SECONDS_PER_YEAR = 365.25 * 86400
 
 Point = Tuple[float, float, str]  # (unix start of interval, gCO2/kWh, kind)
 
@@ -65,9 +82,13 @@ def _get_json(url: str, headers: Optional[Dict] = None):
 class EnergyCharts:
     name = "energy-charts"
     resolution_s = 900
+    mix = "generation"  # public net generation; imports and exports not included
 
-    def __init__(self, zone: str):
+    def __init__(self, zone: str, emission_factor_type: Optional[str] = None):
+        if emission_factor_type:
+            raise SystemExit("--carbon-source energy-charts has no --emission-factor-type choice")
         self.country = zone.lower()
+        self.emissions = "unspecified"  # Energy-Charts doesn't document it
 
     def points(self, start: float, end: float) -> List[Point]:
         def iso(t):
@@ -91,18 +112,21 @@ class ElectricityMaps:
     name = "electricity-maps"
     resolution_s = 3600
     base = "https://api.electricitymaps.com/v3/carbon-intensity"
+    mix = "consumption"  # flow-traced: includes imports, excludes exports
 
-    def __init__(self, zone: str):
+    def __init__(self, zone: str, emission_factor_type: Optional[str] = None):
         self.zone = zone.upper()
+        self.emissions = emission_factor_type or "lifecycle"
         self.token = os.environ.get("ELECTRICITYMAPS_API_KEY")
         if not self.token:
             raise SystemExit("--carbon-source electricity-maps needs ELECTRICITYMAPS_API_KEY")
 
     def points(self, start: float, end: float) -> List[Point]:
         headers = {"auth-token": self.token}
-        rows = _get_json(f"{self.base}/history?zone={self.zone}", headers).get("history", [])
+        query = f"zone={self.zone}&emissionFactorType={self.emissions}"
+        rows = _get_json(f"{self.base}/history?{query}", headers).get("history", [])
         if end > time.time() - self.resolution_s:  # the current hour isn't in history yet
-            rows.append(_get_json(f"{self.base}/latest?zone={self.zone}", headers))
+            rows.append(_get_json(f"{self.base}/latest?{query}", headers))
         points = {}
         for row in rows:
             t = datetime.datetime.fromisoformat(row["datetime"].replace("Z", "+00:00")).timestamp()
@@ -140,16 +164,29 @@ def window_intensity(
 class GridIntensity:
     # Fetched points per (source, zone), shared so train/eval and many result
     # files reuse one request: (fetched_at, start, end, points)
-    _cache: Dict[Tuple[str, str], List] = {}
+    _cache: Dict[Tuple[str, ...], List] = {}
 
-    def __init__(self, source: str, zone: Optional[str], fixed: float):
+    def __init__(self, source: str, zone: Optional[str], fixed: float,
+                 emission_factor_type: Optional[str] = None):
         self.fixed = fixed
+        self.emission_factor_type = emission_factor_type
         self.provider = None
         if source != "fixed":
             if not zone:
                 raise SystemExit(f"--carbon-source {source} needs --carbon-zone (e.g. DE)")
-            self.provider = PROVIDERS[source](zone)
-            self.key = (source, zone.upper())
+            self.provider = PROVIDERS[source](zone, emission_factor_type)
+            self.key = (source, zone.upper(), self.provider.emissions)
+
+    def basis(self) -> Dict:
+        """What the intensity values represent, for comparing results across sources."""
+        fixed = {"emissions": self.emission_factor_type or "unspecified", "mix": "unspecified",
+                 "resolution_s": None}
+        basis = {"method": "location-based", "signal": "average"}
+        if not self.provider:
+            return dict(basis, **fixed)
+        p = self.provider
+        return dict(basis, emissions=p.emissions, mix=p.mix, resolution_s=p.resolution_s,
+                    fallback={"g_per_kwh": self.fixed, **fixed})
 
     def _points(self, start: float, end: float) -> List[Point]:
         cached = self._cache.get(self.key)
@@ -183,10 +220,12 @@ class CarbonAccountant:
     def __init__(self, **settings):
         self.settings = dict(DEFAULTS, **settings)
         s = self.settings
-        self.grid = GridIntensity(s["carbon_source"], s["carbon_zone"], s["fixed_carbon_intensity"])
+        self.grid = GridIntensity(s["carbon_source"], s["carbon_zone"], s["fixed_carbon_intensity"],
+                                  s["emission_factor_type"])
 
     def config(self) -> Dict:
-        return dict(self.settings, computed_at=datetime.datetime.now().isoformat())
+        return dict(self.settings, carbon_intensity_basis=self.grid.basis(),
+                    computed_at=datetime.datetime.now().isoformat())
 
     def phase(self, p: Dict) -> Dict:
         """CO2 and cost for one phase from energy.phase_metrics output."""
@@ -214,6 +253,16 @@ class CarbonAccountant:
             out[f"{basis}_co2_kg_low"] = kwh_low * ci * (1 - ci_unc) / 1000
             out[f"{basis}_co2_kg_high"] = kwh_high * ci * (1 + ci_unc) / 1000
             out[f"{basis}_cost_usd"] = kwh * s["electricity_price"]
+
+        if s["embodied_kg"]:
+            share = duration / (s["lifetime_years"] * SECONDS_PER_YEAR)
+            embodied = s["embodied_kg"] * share
+            unc = s["embodied_uncertainty"]
+            out["embodied_co2_kg"] = embodied
+            out["embodied_co2_kg_low"] = embodied * (1 - unc)
+            out["embodied_co2_kg_high"] = embodied * (1 + unc)
+            for suffix in ("", "_low", "_high"):
+                out[f"footprint_co2_kg{suffix}"] = out[f"total_co2_kg{suffix}"] + out[f"embodied_co2_kg{suffix}"]
         return out
 
     def apply(self, energy: Dict) -> Dict:
@@ -228,7 +277,7 @@ class CarbonAccountant:
             footprint = self.phase(energy[phase])
             energy[phase].update(footprint)
             for key, value in footprint.items():
-                if key.startswith(("net_", "total_")):  # energy, CO2 (with bounds) and cost
+                if key.startswith(("net_", "total_", "embodied_", "footprint_")):  # energy, CO2, cost
                     totals[key] = totals.get(key, 0.0) + value
         energy["experiment"] = totals
         energy["carbon"] = self.config()
@@ -245,6 +294,9 @@ def add_carbon_args(parser: argparse.ArgumentParser):
                    help="Fixed grid intensity in gCO2/kWh, also the fallback (default 480, ~world average)")
     g.add_argument("--carbon-intensity-uncertainty", type=float,
                    help="Relative uncertainty of grid intensity (default: by data kind, 0.10-0.30)")
+    g.add_argument("--emission-factor-type", choices=["lifecycle", "direct"],
+                   help="Grid intensity incl. upstream (lifecycle) or combustion only (direct). Selects "
+                        "the Electricity Maps data; for a fixed value, declares what it is")
     g.add_argument("--pue", type=float, help="Facility overhead factor (default 1.0, no data-centre overhead)")
     g.add_argument("--scope-factor", type=float,
                    help="System power per unit of sensor power, from `python energy.py calibrate` (default 1.0)")
@@ -252,15 +304,25 @@ def add_carbon_args(parser: argparse.ArgumentParser):
                    help="System power not seen by the sensor, in W (default 0)")
     g.add_argument("--scope-uncertainty", type=float, help="Relative error of the scope calibration (default 0)")
     g.add_argument("--electricity-price", type=float, help="Electricity price in USD/kWh (default 0.15)")
+    g.add_argument("--embodied-kg", type=float,
+                   help="Manufacturing footprint of the device in kgCO2e, e.g. from its product carbon "
+                        "footprint (default 0: embodied emissions not counted)")
+    g.add_argument("--lifetime-years", type=float, help="Device lifetime the footprint is spread over (default 5)")
+    g.add_argument("--embodied-uncertainty", type=float,
+                   help="Relative uncertainty of the embodied footprint (default 0.5)")
 
 
 def accountant_from_args(args: argparse.Namespace, stored: Optional[Dict] = None) -> CarbonAccountant:
     """Command-line flags win, then settings stored with a result, then defaults."""
-    settings = {k: v for k, v in (stored or {}).items() if k in DEFAULTS}
+    stored = {k: v for k, v in (stored or {}).items() if k in DEFAULTS}
+    settings = dict(stored)
     settings.update({k: v for k, v in vars(args).items() if k in DEFAULTS and v is not None})
     # A zone without a source means the keyless time-resolved source
     if args.carbon_zone and not args.carbon_source and settings.get("carbon_source", "fixed") == "fixed":
         settings["carbon_source"] = "energy-charts"
+    # The stored emission factor type describes the stored source only
+    if settings.get("carbon_source", "fixed") != stored.get("carbon_source", "fixed") and not args.emission_factor_type:
+        settings.pop("emission_factor_type", None)
     return CarbonAccountant(**settings)
 
 
@@ -279,6 +341,8 @@ def describe(fp: Dict) -> str:
                 f"[{fp[f'{basis}_co2_kg_low'] * 1000:.3f}-{fp[f'{basis}_co2_kg_high'] * 1000:.3f}]")
     parts = [f"net {grams('net')}"] if "net_co2_kg" in fp else []
     parts.append(f"total {grams('total')}")
+    if "embodied_co2_kg" in fp:
+        parts += [f"embodied {grams('embodied')}", f"footprint {grams('footprint')}"]
     return "CO2 " + ", ".join(parts) + f", total cost ${fp['total_cost_usd']:.5f}"
 
 

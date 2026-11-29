@@ -565,9 +565,12 @@ class ExperimentManager:
                     )
             if energy:
                 e = energy["train"]
+                emissions = energy["carbon"]["carbon_intensity_basis"]["emissions"]
+                if emissions == "unspecified":
+                    emissions = "lifecycle/direct unspecified"
                 logging.info(
                     f"  {describe(energy['experiment'])} "
-                    f"(grid {e['carbon_intensity_g_per_kwh']:.0f} gCO2/kWh, "
+                    f"(grid {e['carbon_intensity_g_per_kwh']:.0f} gCO2/kWh {emissions}, "
                     + ", ".join(f"{k} {v:.0%}" for k, v in e["carbon_intensity_kinds"].items())
                     + ")"
                 )

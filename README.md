@@ -204,6 +204,8 @@ For each phase, `train.py` turns the measured energy into CO2 and electricity co
 system energy   = scope factor × measured energy + scope offset × duration
 facility energy = system energy × PUE
 CO2             = facility energy × grid carbon intensity during the phase
+embodied CO2    = device manufacturing footprint × duration / device lifetime   (optional)
+footprint CO2   = total CO2 + embodied CO2
 ```
 
 **Net and total.** Every figure comes in two versions. `net_*` uses the energy the experiment added on top of the idle baseline, which is its marginal cost. `total_*` also charges the idle power drawn while it ran, which is the attributional view used by most footprint tools. The scope offset cancels out of the net figures, because the idle baseline contains it too.
@@ -221,15 +223,32 @@ It runs the GPU at four load levels, asks for the wall-meter reading at each, fi
 | `--carbon-source` | Data | Notes |
 |---|---|---|
 | `energy-charts` (default with a zone) | Fraunhofer ISE [Energy-Charts](https://energy-charts.info), 15-minute values for European countries (`--carbon-zone DE`) | No API key. Actual values appear about two hours late; until then the forecast is used. |
-| `electricity-maps` | [Electricity Maps](https://www.electricitymaps.com), hourly lifecycle intensity for any zone | Needs `ELECTRICITYMAPS_API_KEY`. The free tier covers only the last 24 hours. |
+| `electricity-maps` | [Electricity Maps](https://www.electricitymaps.com), hourly intensity of the electricity consumed in any zone (imports included) | Needs `ELECTRICITYMAPS_API_KEY`. The free tier covers only the last 24 hours. Lifecycle by default; `--emission-factor-type direct` for combustion only. |
 
 Any part of a phase the source can't cover (offline, too old, not yet published) falls back to the fixed value. Each phase records the intensity it used and its mix of `actual`, `estimated`, `forecast` and `fixed` data.
+
+**What the intensity covers.** All sources give a location-based average, the GHG Protocol's location-based Scope 2 method; market-based figures (green tariffs, certificates) and marginal signals are not supported. Sources still differ in ways that change the result by 10–20 %, so each result stores `energy.carbon.carbon_intensity_basis`:
+
+- `emissions`: `lifecycle` (including fuel supply and plant construction) or `direct` (combustion only). GHG Protocol Scope 2 reporting uses direct; footprint studies usually use lifecycle. Energy-Charts doesn't document which it is, so it is recorded as `unspecified`. For a fixed value, declare it with `--emission-factor-type`.
+- `mix`: `generation` (what the zone produces, Energy-Charts) or `consumption` (what it uses, imports included, Electricity Maps).
+- `resolution_s`: time resolution of the source (`null` for a fixed value), plus the `fallback` used where the source had no data.
+
+Compare CO2 figures across results only when these match.
+
+**Embodied emissions.** Manufacturing the hardware also emits CO2. To count it, give the device's manufacturing footprint and lifetime:
+
+```bash
+python train.py ... --embodied-kg 150 --lifetime-years 5
+```
+
+Each phase is charged its share of the lifetime (`embodied_co2_kg`), and `footprint_co2_kg` adds it to the total CO2. This is the operational plus embodied figure defined by the Software Carbon Intensity standard (ISO/IEC 21031). Embodied emissions are not added to the net figures, since owning the hardware is not a marginal cost of one run. Use the manufacturer's product carbon footprint (cradle-to-gate, in kgCO2e) where one is published, e.g. NVIDIA's [HGX H100 summary](https://images.nvidia.com/aem-dam/Solutions/documents/HGX-H100-PCF-Summary.pdf). Otherwise estimate it and keep the default `--embodied-uncertainty` of ±50 %. The share assumes the device is in use for its whole lifetime, so time it sits unused isn't charged to any run. The default of 0 leaves embodied emissions out.
 
 **Uncertainty.** Each CO2 figure has `_low` and `_high` worst-case bounds combining:
 
 - sensor accuracy: ±5 W for NVML (NVIDIA's stated accuracy), and an assumed ±5 % for Jetson sensors
 - `--scope-uncertainty`: the calibration fit error
 - grid intensity, assumed to be ±10 % for actual data, ±15 % for estimates, ±20 % for forecasts and ±30 % for a fixed value; `--carbon-intensity-uncertainty` overrides this
+- `--embodied-uncertainty` for the embodied figures (default ±50 %)
 
 They are bounds, not a statistical confidence interval.
 
@@ -253,7 +272,7 @@ Useful options:
 | `--batch-size`, `--epochs`, `--seed` | Training settings |
 | `--gpu-memory-fraction` | Caps this process's share of GPU memory on a shared GPU |
 | `--idle-seconds` | Length of the idle baseline window before each experiment (0 turns off baseline subtraction) |
-| `--carbon-zone`, `--carbon-source`, `--carbon-intensity`, `--pue`, `--scope-*`, `--electricity-price` | CO2 and cost settings (see above) |
+| `--carbon-zone`, `--carbon-source`, `--carbon-intensity`, `--emission-factor-type`, `--pue`, `--scope-*`, `--embodied-kg`, `--lifetime-years`, `--electricity-price` | CO2 and cost settings (see above) |
 | `--no-energy` | Skips energy, CO2 and cost measurement |
 | `--results-dir` | Where results are written (default `experiment_results`) |
 
