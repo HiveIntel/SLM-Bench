@@ -180,7 +180,10 @@ For each model × dataset pair, `train.py` fine-tunes the model as a causal LM o
 | Device | Source | What it covers |
 |--------|--------|----------------|
 | DGX Spark and other NVIDIA GPUs | NVML hardware energy counter | GPU only. CPU, memory and the rest of the system are not included. |
-| Jetson Orin / Xavier, Jetson Nano / TX2 | INA3221 power monitor in sysfs, sampled every 50 ms and integrated | The module input rail (`VDD_IN` / `POM_5V_IN`) when the board has one; otherwise the sum of all rails (e.g. AGX Orin) |
+| Jetson Orin NX / Nano, Xavier NX, Jetson Nano / TX2 | INA3221 power monitor in sysfs, sampled every 50 ms and integrated | The module input rail (`VDD_IN` / `POM_5V_IN`) |
+| Jetson AGX Orin, IGX Orin | INA3221, as above | The module's three supply rails, `VDD_GPU_SOC` + `VDD_CPU_CV` + `VIN_SYS_5V0`. These boards have no input rail. `VDDQ_VDD2_1V8AO` is fed from `VIN_SYS_5V0` and the IGX's `CVB_*` rails measure its carrier board, so they are reported per rail but left out of the total. |
+| Jetson Thor | INA238 on the module input, sampled the same way | The module input (`VIN`). Thor's INA3221 rails cover only part of the module. |
+| Other Jetson boards | INA3221, as above | The sum of all rails |
 
 Before each experiment, `train.py` measures the idle power for `--idle-seconds` (10 s by default). The `energy` block in the results JSON then reports, separately for `train` and `eval`:
 
@@ -195,6 +198,18 @@ Caveats:
 - On DGX Spark the NVML energy counter undercounts if it is read more often than every 250 ms, so `energy.py` spaces its reads: back-to-back phases share one reading, and phases shorter than 250 ms are padded with idle time. Other tools that read the counter at the same time, such as another energy meter, may still disturb it, so don't run them during a benchmark.
 - The sensors average over up to about a second, so phases shorter than about 5 s are imprecise; `train.py` logs a warning when that happens. Raise `--eval-samples` or `--train-samples` to get longer phases.
 - For whole-system or wall-plug energy, use an external power meter.
+
+`python energy.py probe` prints the backend, what its total covers, and each rail's power right now.
+
+Before this layout was added, `energy.py` summed every rail on the AGX Orin, IGX Orin and Thor. Results from those boards measured before the change cover something else. Under load, read one after the other:
+
+| Board | Before (sum of rails) | Now |
+|---|---|---|
+| AGX Orin 64GB | 26.0 W | 23.6 W |
+| IGX Orin | 82.8 W | 45.0 W |
+| Jetson Thor | 14.1 W | 20.3 W |
+
+Each result's `energy.<phase>.scope` records which rails it covers.
 
 ### CO2 and cost
 

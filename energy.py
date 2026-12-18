@@ -5,10 +5,16 @@ Backends (picked automatically):
             (nvmlDeviceGetTotalEnergyConsumption). Covers the GPU only: CPU,
             memory and the rest of the system are not included. NVML reports
             the whole device, so other processes on the same GPU are counted too.
-  jetson  - Jetson Orin / Xavier (ina3221 hwmon) and the original Nano / TX2
-            (ina3221x iio). There is no energy counter, so power is sampled and
-            integrated. The module input rail (VDD_IN / POM_5V_IN) is used when
-            present; otherwise all rails are summed (e.g. AGX Orin).
+  jetson  - Jetson boards: the INA3221 rail monitors (hwmon on JetPack 5-7, iio
+            on the original Nano / TX2) and, on Jetson Thor, the INA238 on the
+            module input. There is no energy counter, so power is sampled and
+            integrated. What the total covers, in order of preference:
+              - the input rail (VDD_IN / POM_5V_IN): Orin NX / Nano, Xavier NX,
+                Nano, TX2;
+              - the module's three supply rails (VDD_GPU_SOC + VDD_CPU_CV +
+                VIN_SYS_5V0): AGX Orin and IGX Orin, which have no input rail;
+              - the module input (VIN, on the INA238): Jetson Thor;
+              - otherwise every rail, summed.
 
 Usage:
     meter = EnergyMeter()            # or EnergyMeter.create(), None if unsupported
@@ -26,6 +32,16 @@ import time
 from typing import Dict, Optional
 
 TOTAL_RAILS = ("VDD_IN", "POM_5V_IN")
+# AGX Orin / IGX Orin modules have no input rail: GPU+SoC and CPU+CV come in on
+# their own rails and the rest on the 5 V system rail. VDDQ_VDD2_1V8AO is fed
+# from VIN_SYS_5V0, and the IGX's CVB_* rails measure its carrier board, so
+# summing every rail counts power twice: +11 % on an AGX Orin 64GB and +87 % on
+# an IGX Orin under load (Dec 2026).
+MODULE_RAILS = ("VDD_GPU_SOC", "VDD_CPU_CV", "VIN_SYS_5V0")
+# Jetson Thor (JetPack 7): the INA3221 has only VDD_GPU, VDD_CPU_SOC_MSS and
+# VIN_SYS_5V0, which miss about a third of the module (15.0 W against 23.2 W
+# under load, Dec 2026). An INA238 labelled VIN measures the whole module input.
+MODULE_INPUT_RAILS = ("VIN",)
 # Reading the NVML energy counter more often than this makes it undercount
 # (measured on GB10: -13 % when polled every 100 ms, -40 % every 20 ms)
 COUNTER_MIN_GAP_S = 0.25
@@ -34,6 +50,14 @@ COUNTER_MIN_GAP_S = 0.25
 def _read(path: str) -> float:
     with open(path) as f:
         return float(f.read())
+
+
+def _text(path: str) -> str:
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
 
 
 class NvmlBackend:
@@ -67,10 +91,10 @@ class NvmlBackend:
 class JetsonBackend:
     name = "jetson"
 
-    def __init__(self):
+    def __init__(self, sysfs: str = "/sys"):
         self.sensors = []  # (label, reader returning watts)
-        # Orin / Xavier, JetPack 5-6: hwmon reports mV and mA per channel
-        for label_file in sorted(glob.glob("/sys/bus/i2c/drivers/ina3221/*/hwmon/hwmon*/in*_label")):
+        # Orin / Xavier / Thor, JetPack 5-7: hwmon reports mV and mA per channel
+        for label_file in sorted(glob.glob(f"{sysfs}/bus/i2c/drivers/ina3221/*/hwmon/hwmon*/in*_label")):
             folder = os.path.dirname(label_file)
             channel = os.path.basename(label_file)[2:-len("_label")]
             volts, amps = f"{folder}/in{channel}_input", f"{folder}/curr{channel}_input"
@@ -78,21 +102,39 @@ class JetsonBackend:
             # Channel 7 is the "sum of shunt voltages", not a rail
             if os.path.exists(amps) and not label.lower().startswith("sum"):
                 self.sensors.append((label, lambda v=volts, a=amps: _read(v) * _read(a) / 1e6))
+        # Thor, JetPack 7: the INA238 on the module input has its own power register (uW)
+        for folder in sorted(glob.glob(f"{sysfs}/class/hwmon/hwmon*")):
+            power = f"{folder}/power1_input"
+            if (_text(f"{folder}/name") == "ina238" and os.path.exists(power)
+                    and _text(f"{folder}/label") in MODULE_INPUT_RAILS):
+                self.sensors.append((_text(f"{folder}/label"), lambda p=power: _read(p) / 1e6))
         # Original Nano / TX1 / TX2, JetPack 4: iio reports mW per rail
-        for power_file in sorted(glob.glob("/sys/bus/i2c/drivers/ina3221x/*/iio:device*/in_power*_input")):
+        for power_file in sorted(glob.glob(f"{sysfs}/bus/i2c/drivers/ina3221x/*/iio:device*/in_power*_input")):
             n = power_file.rsplit("in_power", 1)[1].split("_")[0]
             label = open(f"{os.path.dirname(power_file)}/rail_name_{n}").read().strip()
             self.sensors.append((label, lambda p=power_file: _read(p) / 1000.0))
         if not self.sensors:
             raise RuntimeError("no ina3221 sensors found")
         labels = [label for label, _ in self.sensors]
-        self.total_rail = next((r for r in TOTAL_RAILS if r in labels), None)
-        self.scope = self.total_rail or "sum of " + ", ".join(labels)
+        inputs = [r for r in TOTAL_RAILS if r in labels][:1]
+        module_input = [r for r in MODULE_INPUT_RAILS if r in labels][:1]
+        if inputs:
+            self.total_rails, self.scope = inputs, inputs[0]
+        elif all(r in labels for r in MODULE_RAILS):
+            self.total_rails, self.scope = list(MODULE_RAILS), "module: " + " + ".join(MODULE_RAILS)
+        elif module_input:
+            self.total_rails, self.scope = module_input, "module input: " + module_input[0]
+        else:
+            self.total_rails, self.scope = None, "sum of " + ", ".join(labels)
         # No published end-to-end accuracy for the module sensors; assume +/- 5 %
         self.power_uncertainty_w, self.power_uncertainty_rel = 0.0, 0.05
 
     def rails(self) -> Dict[str, float]:
         return {label: read() for label, read in self.sensors}
+
+    def total_power_w(self, rails: Dict[str, float]) -> float:
+        """The rails the scope covers, summed (power or energy alike)."""
+        return sum(rails[r] for r in self.total_rails) if self.total_rails else sum(rails.values())
 
     def energy_counter_j(self) -> Optional[float]:
         return None
@@ -174,8 +216,8 @@ class EnergyMeter:
         rails = self.rail_energy_j()
         if self.counter_start is not None and self.counter_end is not None:
             total = self.counter_end - self.counter_start
-        elif getattr(self.backend, "total_rail", None):
-            total = rails[self.backend.total_rail]
+        elif hasattr(self.backend, "total_power_w"):
+            total = self.backend.total_power_w(rails)
         else:
             total = sum(rails.values())
         return {
@@ -275,6 +317,10 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.command == "probe":
         m = EnergyMeter()
-        print(m.backend.name, m.backend.scope, m.backend.rails())
+        rails = m.backend.rails()
+        total = m.backend.total_power_w(rails) if hasattr(m.backend, "total_power_w") else sum(rails.values())
+        print(f"{m.backend.name}, scope {m.backend.scope}: {total:.2f} W")
+        for label, w in rails.items():
+            print(f"  {label:20s} {w:8.2f} W")
     else:
         calibrate(settle_s=args.settle_seconds, measure_s=args.measure_seconds)
