@@ -192,19 +192,76 @@ Before each experiment, `train.py` measures the idle power for `--idle-seconds` 
 Caveats:
 
 - NVML reports the whole GPU, so other processes using it during a run are counted too. Subtracting the baseline removes their steady draw, not their bursts.
+- On DGX Spark the NVML energy counter undercounts if it is read more often than every 250 ms, so `energy.py` spaces its reads: back-to-back phases share one reading, and phases shorter than 250 ms are padded with idle time. Other tools that read the counter at the same time, such as another energy meter, may still disturb it, so don't run them during a benchmark.
 - The sensors average over up to about a second, so phases shorter than about 5 s are imprecise; `train.py` logs a warning when that happens. Raise `--eval-samples` or `--train-samples` to get longer phases.
 - For whole-system or wall-plug energy, use an external power meter.
 
 ### CO2 and cost
 
-`train.py` converts the measured energy into kWh, CO2 and electricity cost using two fixed factors:
+For each phase, `train.py` turns the measured energy into CO2 and electricity cost:
 
-- `--carbon-intensity`: grid carbon intensity in gCO2/kWh. The default of 480 is roughly the world average; use your grid's figure (for example about 360–380 for Germany in recent years).
-- `--electricity-price`: price in USD per kWh. The default of 0.15 is a placeholder; use your own tariff.
+```
+system energy   = scope factor × measured energy + scope offset × duration
+facility energy = system energy × PUE
+CO2             = facility energy × grid carbon intensity during the phase
+embodied CO2    = device manufacturing footprint × duration / device lifetime   (optional)
+footprint CO2   = total CO2 + embodied CO2
+```
 
-Each `train` and `eval` block gets `energy_kwh`, `co2_kg` and `cost_usd`, and `energy.experiment` holds the sum of both. The conversion uses the net energy (idle baseline subtracted), so the figures cover only what the experiment added. With `--idle-seconds 0` it uses the total energy instead. `energy.footprint_basis` records which one was used, and the factors are stored next to it so you can recompute the figures later. The log ends with the total footprint over all experiments.
+**Net and total.** Every figure comes in two versions. `net_*` uses the energy the experiment added on top of the idle baseline, which is its marginal cost. `total_*` also charges the idle power drawn while it ran, which is the attributional view used by most footprint tools. The scope offset cancels out of the net figures, because the idle baseline contains it too.
 
-These figures inherit the scope of the energy measurement (GPU only on DGX Spark) and use an average grid intensity, not the marginal one at the time of the run.
+**Scope.** The sensors miss part of the system (on DGX Spark they see only the GPU). To correct for this, plug the device into a wall-plug power meter and run:
+
+```bash
+python energy.py calibrate
+```
+
+It runs the GPU at four load levels, asks for the wall-meter reading at each, fits `wall = offset + factor × sensor`, and prints the `--scope-factor`, `--scope-offset-w` and `--scope-uncertainty` flags to use. Without calibration the factor is 1 and the offset 0, so the figures cover only what the sensor sees.
+
+**Grid carbon intensity.** By default this is a fixed `--carbon-intensity` (480 gCO2/kWh, roughly the world average). With `--carbon-zone` it uses the intensity for that place and time, averaged over each phase:
+
+| `--carbon-source` | Data | Notes |
+|---|---|---|
+| `energy-charts` (default with a zone) | Fraunhofer ISE [Energy-Charts](https://energy-charts.info), 15-minute values for European countries (`--carbon-zone DE`) | No API key. Actual values appear about two hours late; until then the forecast is used. |
+| `electricity-maps` | [Electricity Maps](https://www.electricitymaps.com), hourly intensity of the electricity consumed in any zone (imports included) | Needs `ELECTRICITYMAPS_API_KEY`. The free tier covers only the last 24 hours. Lifecycle by default; `--emission-factor-type direct` for combustion only. |
+
+Any part of a phase the source can't cover (offline, too old, not yet published) falls back to the fixed value. Each phase records the intensity it used and its mix of `actual`, `estimated`, `forecast` and `fixed` data.
+
+**What the intensity covers.** All sources give a location-based average, the GHG Protocol's location-based Scope 2 method; market-based figures (green tariffs, certificates) and marginal signals are not supported. Sources still differ in ways that change the result by 10–20 %, so each result stores `energy.carbon.carbon_intensity_basis`:
+
+- `emissions`: `lifecycle` (including fuel supply and plant construction) or `direct` (combustion only). GHG Protocol Scope 2 reporting uses direct; footprint studies usually use lifecycle. Energy-Charts doesn't document which it is, so it is recorded as `unspecified`. For a fixed value, declare it with `--emission-factor-type`.
+- `mix`: `generation` (what the zone produces, Energy-Charts) or `consumption` (what it uses, imports included, Electricity Maps).
+- `resolution_s`: time resolution of the source (`null` for a fixed value), plus the `fallback` used where the source had no data.
+
+Compare CO2 figures across results only when these match.
+
+**Embodied emissions.** Manufacturing the hardware also emits CO2. To count it, give the device's manufacturing footprint and lifetime:
+
+```bash
+python train.py ... --embodied-kg 150 --lifetime-years 5
+```
+
+Each phase is charged its share of the lifetime (`embodied_co2_kg`), and `footprint_co2_kg` adds it to the total CO2. This is the operational plus embodied figure defined by the Software Carbon Intensity standard (ISO/IEC 21031). Embodied emissions are not added to the net figures, since owning the hardware is not a marginal cost of one run. Use the manufacturer's product carbon footprint (cradle-to-gate, in kgCO2e) where one is published, e.g. NVIDIA's [HGX H100 summary](https://images.nvidia.com/aem-dam/Solutions/documents/HGX-H100-PCF-Summary.pdf). Otherwise estimate it and keep the default `--embodied-uncertainty` of ±50 %. The share assumes the device is in use for its whole lifetime, so time it sits unused isn't charged to any run. The default of 0 leaves embodied emissions out.
+
+**Uncertainty.** Each CO2 figure has `_low` and `_high` worst-case bounds combining:
+
+- sensor accuracy: ±5 W for NVML (NVIDIA's stated accuracy), and an assumed ±5 % for Jetson sensors
+- `--scope-uncertainty`: the calibration fit error
+- grid intensity, assumed to be ±10 % for actual data, ±15 % for estimates, ±20 % for forecasts and ±30 % for a fixed value; `--carbon-intensity-uncertainty` overrides this
+- `--embodied-uncertainty` for the embodied figures (default ±50 %)
+
+They are bounds, not a statistical confidence interval.
+
+**Other settings.** `--pue` adds data-centre overhead (default 1.0, right for a desk device; data centres are typically 1.1–1.6). `--electricity-price` sets the USD/kWh price for cost figures (default 0.15, a placeholder).
+
+**Recomputing.** All settings are stored in `energy.carbon` with each result, so the figures can be recomputed later without rerunning anything. Use this once actual grid data has replaced the forecast, or after calibrating the scope:
+
+```bash
+python carbon.py update experiment_results
+python carbon.py update experiment_results --scope-factor 1.9 --scope-offset-w 32 --scope-uncertainty 0.05
+```
+
+Flags given to `update` override the stored settings.
 
 Useful options:
 
@@ -215,8 +272,7 @@ Useful options:
 | `--batch-size`, `--epochs`, `--seed` | Training settings |
 | `--gpu-memory-fraction` | Caps this process's share of GPU memory on a shared GPU |
 | `--idle-seconds` | Length of the idle baseline window before each experiment (0 turns off baseline subtraction) |
-| `--carbon-intensity` | Grid carbon intensity in gCO2/kWh for CO2 estimates (default 480) |
-| `--electricity-price` | Electricity price in USD/kWh for cost estimates (default 0.15) |
+| `--carbon-zone`, `--carbon-source`, `--carbon-intensity`, `--emission-factor-type`, `--pue`, `--scope-*`, `--embodied-kg`, `--lifetime-years`, `--electricity-price` | CO2 and cost settings (see above) |
 | `--no-energy` | Skips energy, CO2 and cost measurement |
 | `--results-dir` | Where results are written (default `experiment_results`) |
 
