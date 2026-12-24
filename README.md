@@ -6,7 +6,7 @@
 
 **Which small language model should run on your device, and what does each answer cost in energy?** SLM-Bench runs quantised small models on real edge hardware and measures quality, speed and energy per answer.
 
-**[Leaderboard](https://swarm.hiveintel.ai/leaderboard/)** · **[Results](results/edge/)** · **[How it works and how to run it](EDGE.md)** · **[The 2025 fine-tuning benchmark](FINETUNING.md)**
+**[Leaderboard](https://swarm.hiveintel.ai/)** · **[Results](results/edge/)** · **[How it works and how to run it](EDGE.md)** · **[The 2025 fine-tuning benchmark](FINETUNING.md)**
 
 ## New in December 2026: the device benchmark
 
@@ -34,7 +34,7 @@ The models with the highest score on the six practical tasks, among the 25 entri
 | Jetson Orin NX 16 GB | gemma-4-12b-it | 0.81 | 8 | 376 | Qwen3.5-4B | 0.73 | 16 | 137 |
 | Orin NX 16 GB, second board | gemma-4-12b-it | 0.81 | 8 | 350 | Qwen3.5-4B | 0.73 | 16 | 128 |
 
-*Score* is the mean over the six tasks, from 0 to 1; on the boards its standard error is about 0.03. *J* is energy per answer at the device's own sensor, idle draw included. The sensors cover different parts of each device, so compare joules only within a row. The [leaderboard](https://swarm.hiveintel.ai/leaderboard/) has all models, tracks and the wall-plug energy.
+*Score* is the mean over the six tasks, from 0 to 1; on the boards its standard error is about 0.03. *J* is energy per answer at the device's own sensor, idle draw included. The sensors cover different parts of each device, so compare joules only within a row. The [leaderboard](https://swarm.hiveintel.ai/) has all models, tracks and the wall-plug energy.
 
 Two things stand out:
 
