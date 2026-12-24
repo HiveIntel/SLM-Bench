@@ -15,3 +15,9 @@ venv/
 # Local secrets (SMTP_USER / SMTP_PASSWORD, HF_TOKEN)
 .env
 .env.*
+
+# Device benchmark (EDGE.md): downloaded data and models, llama.cpp, own runs (logs/ is above)
+data/
+models/
+third_party/
+results/campaign/

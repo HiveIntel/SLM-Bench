@@ -20,6 +20,10 @@ Despite their growing prominence, a notable gap exists in the systematic evaluat
 - **Measurement of Environmental Impacts**: Integrates metrics for energy consumption and CO2 emissions to assess sustainability, an aspect often overlooked in benchmarking
 - **Evaluation Across Diverse Settings**: Rigorously evaluates 15 SLMs on 9 tasks using 23 datasets from 14 domains
 
+## Device Benchmark: Inference on Six Edge Devices
+
+Besides the fine-tuning benchmark below, the repository measures inference: about 120 quantised small models and their variants on a DGX Spark, a Jetson AGX Thor, an AGX Orin, an IGX Orin and two Orin NX boards, with accuracy, speed and energy per answer on text, practical, vision, tool-calling and thinking tasks. **[EDGE.md](EDGE.md)** describes the experiments, the results in `results/edge/` and how to run them.
+
 ## Datasets
 
 SLM-Bench incorporates 23 diverse datasets spanning 14 domains and 9 task types:
@@ -332,7 +336,7 @@ The container runs as an unprivileged user (UID 1000), so mounted host directori
 
 ## License
 
-This project is licensed under the MIT License 
+The code is under the MIT License, except `slmbench/practical_eval/` (Apache-2.0). The results in `results/edge/` are under CC BY 4.0. See [EDGE.md](EDGE.md#licences).
 
 ## Links
 
